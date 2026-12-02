@@ -136,6 +136,8 @@ function Copy-MonoEcranScript {
         taskRescue  = [string]$Config.tasks.rescue
         settleMs    = [int]$Config.monoEcran.settleMs
         timeoutSec  = [int]$Config.monoEcran.timeoutSec
+        resolution         = [string]$Config.monoEcran.resolution
+        resolutionFallback = @($Config.monoEcran.resolutionFallback | Where-Object { $_ } | ForEach-Object { [string]$_ })
     }
     $json = $settings | ConvertTo-Json
     $file = Join-Path $Paths.ScriptsDir 'settings.json'
@@ -560,6 +562,8 @@ function Show-RemoteChecklist {
    3. Configuration > General > Command Preparations : mono-ecran-on / mono-ecran-off doivent y figurer.
    4. Teste le mono-écran EN LOCAL avant tout : lance puis quitte un stream ; journal :
       $env:LOCALAPPDATA\ResetPack\remote.log
+      Pendant le stream, l'écran gardé passe à la forme de l'écran du client (21:9 -> 16:9), puis revient à la fin
+      (monoEcran.resolution dans config\remote.json : client | fixed | off).
 
   MOONLIGHT (EXODIUS)
    5. Moonlight installé (winget install --id $($Config.client.moonlightWingetId) -e), Tailscale connecté.

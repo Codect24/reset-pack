@@ -31,13 +31,13 @@ BeforeAll {
         $s1 = 'SN-PRINCIPAL'; $s2 = 'SN-GAUCHE'; $s3 = 'SN-DROITE'
         if ($SameSerial) { $s1 = 'DUP'; $s2 = 'DUP'; $s3 = 'DUP' }
         $script:Sim = @(
-            [ordered]@{ Resolution = '3440 X 1440'; Active = 'Yes'; Disconnected = 'No'; Primary = 'Yes'; Name = '\\.\DISPLAY1'
+            [ordered]@{ Resolution = '3440 X 1440'; Frequency = '144'; Active = 'Yes'; Disconnected = 'No'; Primary = 'Yes'; Name = '\\.\DISPLAY1'
                 'Monitor ID' = 'MONITOR\GSM5BBF\{4d36e96e-e325-11ce-bfc1-08002be10318}\0001'; 'Short Monitor ID' = 'GSM5BBF'
                 'Monitor Name' = 'LG ULTRAGEAR'; 'Monitor Serial Number' = $s1 }
-            [ordered]@{ Resolution = '2560 X 1440'; Active = 'Yes'; Disconnected = 'No'; Primary = 'No'; Name = '\\.\DISPLAY2'
+            [ordered]@{ Resolution = '2560 X 1440'; Frequency = '165'; Active = 'Yes'; Disconnected = 'No'; Primary = 'No'; Name = '\\.\DISPLAY2'
                 'Monitor ID' = 'MONITOR\SAM7340\{4d36e96e-e325-11ce-bfc1-08002be10318}\0002'; 'Short Monitor ID' = 'SAM7340'
                 'Monitor Name' = 'Odyssey G7'; 'Monitor Serial Number' = $s2 }
-            [ordered]@{ Resolution = '1920 X 1080'; Active = 'Yes'; Disconnected = 'No'; Primary = 'No'; Name = '\\.\DISPLAY3'
+            [ordered]@{ Resolution = '1920 X 1080'; Frequency = '60'; Active = 'Yes'; Disconnected = 'No'; Primary = 'No'; Name = '\\.\DISPLAY3'
                 'Monitor ID' = 'MONITOR\DELA0B1\{4d36e96e-e325-11ce-bfc1-08002be10318}\0003'; 'Short Monitor ID' = 'DELA0B1'
                 'Monitor Name' = 'DELL P2422H'; 'Monitor Serial Number' = $s3 }
         )
@@ -45,6 +45,11 @@ BeforeAll {
         $script:SimNoHeader = $false
         $script:SimDisableAlsoKills = $null
         $script:SimListFails = $false
+        # Modes que le pilote accepte (/SetMonitors), refus de toute fréquence imposée, /LoadConfig qui oublierait la résolution
+        $script:SimModes = @('3440x1440', '2560x1440', '1920x1080', '1280x720')
+        $script:SimRejectFrequency = $false
+        $script:SimLoadKeepsMode = $false
+        $script:SimSaved = $null
     }
 
     function Find-SimMonitor {
@@ -81,8 +86,29 @@ BeforeAll {
                 }
                 Set-Content -LiteralPath $rest[0] -Value ($xml + '</monitors_list>') -Encoding UTF8
             }
-            '/SaveConfig' { Set-Content -LiteralPath $rest[0] -Value '[Monitor0]' }
-            '/LoadConfig' { foreach ($m in $script:Sim) { $m.Active = 'Yes' } }
+            '/SaveConfig' {
+                Set-Content -LiteralPath $rest[0] -Value '[Monitor0]'
+                $script:SimSaved = @($script:Sim | ForEach-Object { @{ Resolution = $_.Resolution; Frequency = $_.Frequency } })
+            }
+            '/LoadConfig' {
+                for ($i = 0; $i -lt $script:Sim.Count; $i++) {
+                    $script:Sim[$i].Active = 'Yes'
+                    if ($script:SimSaved -and -not $script:SimLoadKeepsMode) {
+                        $script:Sim[$i].Resolution = $script:SimSaved[$i].Resolution
+                        $script:Sim[$i].Frequency = $script:SimSaved[$i].Frequency
+                    }
+                }
+            }
+            '/SetMonitors' {
+                $kv = @{}
+                foreach ($tok in ($rest[0] -split '\s+')) { if ($tok -match '^([^=]+)=(.*)$') { $kv[$Matches[1]] = $Matches[2] } }
+                $target = @(Find-SimMonitor $kv['Name'])
+                if ($target.Count -ne 1) { return }
+                if ($script:SimModes -notcontains ('{0}x{1}' -f $kv['Width'], $kv['Height'])) { return }
+                if ($kv['DisplayFrequency'] -and $script:SimRejectFrequency) { return }
+                $target[0].Resolution = '{0} X {1}' -f $kv['Width'], $kv['Height']
+                if ($kv['DisplayFrequency']) { $target[0].Frequency = $kv['DisplayFrequency'] }
+            }
             '/disable' {
                 foreach ($id in $rest) { foreach ($m in (Find-SimMonitor $id)) { $m.Active = 'No' } }
                 if ($script:SimDisableAlsoKills) { foreach ($m in (Find-SimMonitor $script:SimDisableAlsoKills)) { $m.Active = 'No' } }
@@ -101,10 +127,17 @@ BeforeAll {
     }
 
     function Get-TestSetting {
-        param([string]$Keep = 'primary')
+        param([string]$Keep = 'primary', [string]$Resolution = 'client')
         $exe = Join-Path $TestDrive 'MultiMonitorTool.exe'
         if (-not (Test-Path $exe)) { Set-Content -LiteralPath $exe -Value 'faux' }
-        [pscustomobject]@{ mmtPath = $exe; keepMonitor = $Keep; taskOn = 'T-on'; taskOff = 'T-off'; taskRescue = 'T-rescue'; settleMs = 0; timeoutSec = 5 }
+        [pscustomobject]@{ mmtPath = $exe; keepMonitor = $Keep; taskOn = 'T-on'; taskOff = 'T-off'; taskRescue = 'T-rescue'; settleMs = 0; timeoutSec = 5
+            resolution = $Resolution; resolutionFallback = @('2560x1440', '1920x1080') }
+    }
+
+    function Get-SimMode {
+        # Résolution courante d'un écran simulé, au format de la config ('3440x1440').
+        param([int]$Index)
+        return ($script:Sim[$Index].Resolution -replace '\s*X\s*', 'x')
     }
 
     function Read-JsonArray {
@@ -142,6 +175,17 @@ Describe 'config/remote.json' {
     It 'préfixe toutes les tâches par ResetPack-' {
         foreach ($p in $script:Cfg.tasks.PSObject.Properties) { $p.Value | Should -BeLike 'ResetPack-*' }
         $script:Cfg.tasks.rescue | Should -Be 'ResetPack-ReactiverEcrans'
+    }
+    It 'passage en 16:9 : mode valide, repli en 16:9 seulement, configuration d''écran de Sunshine coupée' {
+        $script:Cfg.monoEcran.resolution | Should -BeIn @('client', 'fixed', 'off')
+        $fb = @($script:Cfg.monoEcran.resolutionFallback)
+        $fb.Count | Should -BeGreaterThan 0
+        foreach ($f in $fb) {
+            $m = ConvertTo-MonoMode $f
+            $m | Should -Not -BeNullOrEmpty
+            ($m.Width * 9) | Should -Be ($m.Height * 16)
+        }
+        $script:Cfg.sunshine.enforce.dd_configuration_option | Should -Be 'disabled'
     }
     It 'ne contient aucun secret (pas de clé password/authkey, pas de tskey-)' {
         $raw = Get-Content (Join-Path $script:Repo 'config\remote.json') -Raw
@@ -295,6 +339,186 @@ Describe 'mono-écran : MultiMonitorTool simulé (3 écrans)' {
     }
 }
 
+Describe 'passage en 16:9 : écran gardé 21:9 (3440x1440 @ 144 Hz), MultiMonitorTool simulé' {
+    BeforeAll {
+        $script:ClientVars = @('SUNSHINE_CLIENT_WIDTH', 'SUNSHINE_CLIENT_HEIGHT', 'SUNSHINE_CLIENT_FPS')
+        $script:SavedClientEnv = @{}
+        foreach ($k in $script:ClientVars) { $script:SavedClientEnv[$k] = [Environment]::GetEnvironmentVariable($k) }
+        function New-TestClient {
+            param([int]$Width, [int]$Height)
+            [pscustomobject]@{ Width = $Width; Height = $Height; Fps = 60; Source = 'sunshine' }
+        }
+        function Read-TestState { Get-Content (Join-Path $env:RESETPACK_REMOTE_DIR 'mono-ecran\etat.json') -Raw | ConvertFrom-Json }
+    }
+    AfterAll {
+        foreach ($k in $script:ClientVars) { [Environment]::SetEnvironmentVariable($k, $script:SavedClientEnv[$k]) }
+    }
+    BeforeEach {
+        Initialize-SimMonitor
+        $env:RESETPACK_REMOTE_DIR = Join-Path $TestDrive ('data-' + [guid]::NewGuid().ToString('N'))
+        Mock Invoke-Mmt { Invoke-SimMmt -Arguments $Arguments; $true }
+        Mock Start-Sleep { }
+        foreach ($k in $script:ClientVars) { [Environment]::SetEnvironmentVariable($k, $null) }
+    }
+
+    It "sans résolution du client : 2560x1440 à 144 Hz, sur l'écran gardé seulement, après /disable" {
+        Invoke-MonoEcranOn -Settings (Get-TestSetting) | Should -Be 'ok'
+        $set = @(Get-SimCall '/SetMonitors')
+        $set.Count | Should -Be 1
+        $set[0][1] | Should -Be 'Name=SN-PRINCIPAL Width=2560 Height=1440 DisplayFrequency=144'
+        Get-SimMode 0 | Should -Be '2560x1440'
+        $verbs = @($script:MmtCalls | ForEach-Object { $_[0] })
+        $verbs.IndexOf('/disable') | Should -BeLessThan $verbs.IndexOf('/SetMonitors')
+        $verbs.IndexOf('/SaveConfig') | Should -BeLessThan $verbs.IndexOf('/SetMonitors')
+        $st = Read-TestState
+        $st.resolution.from | Should -Be '3440x1440'
+        $st.resolution.fromHz | Should -Be 144
+        $st.resolution.applied | Should -Be '2560x1440'
+    }
+
+    It 'essaie d''abord la résolution demandée par Moonlight (1920x1080)' {
+        Invoke-MonoEcranOn -Settings (Get-TestSetting) -Client (New-TestClient 1920 1080) | Should -Be 'ok'
+        @(Get-SimCall '/SetMonitors')[0][1] | Should -Match 'Width=1920 Height=1080'
+        Get-SimMode 0 | Should -Be '1920x1080'
+    }
+
+    It 'résolution du client plus grande que l''écran (2560x1600) : ignorée, repli sur 2560x1440' {
+        Invoke-MonoEcranOn -Settings (Get-TestSetting) -Client (New-TestClient 2560 1600) | Should -Be 'ok'
+        $set = @(Get-SimCall '/SetMonitors')
+        $set.Count | Should -Be 1
+        $set[0][1] | Should -Match 'Width=2560 Height=1440'
+    }
+
+    It 'mode refusé par le pilote : passe au suivant' {
+        $script:SimModes = @('3440x1440', '1920x1080')
+        Invoke-MonoEcranOn -Settings (Get-TestSetting) | Should -Be 'ok'
+        @(Get-SimCall '/SetMonitors').Count | Should -Be 3   # 2560 à 144 Hz, 2560 sans fréquence, 1920 à 144 Hz
+        Get-SimMode 0 | Should -Be '1920x1080'
+    }
+
+    It 'fréquence refusée : réessaie le même mode sans fréquence' {
+        $script:SimRejectFrequency = $true
+        Invoke-MonoEcranOn -Settings (Get-TestSetting) | Should -Be 'ok'
+        $set = @(Get-SimCall '/SetMonitors')
+        $set.Count | Should -Be 2
+        $set[1][1] | Should -Be 'Name=SN-PRINCIPAL Width=2560 Height=1440'
+        Get-SimMode 0 | Should -Be '2560x1440'
+    }
+
+    It 'aucun mode accepté : mono-écran quand même, stream à la résolution actuelle' {
+        $script:SimModes = @('3440x1440')
+        Invoke-MonoEcranOn -Settings (Get-TestSetting) | Should -Be 'ok'
+        Get-SimMode 0 | Should -Be '3440x1440'
+        @($script:Sim | Where-Object { $_.Active -eq 'Yes' }).Count | Should -Be 1
+        (Read-TestState).resolution.applied | Should -BeNullOrEmpty
+    }
+
+    It 'écran gardé déjà en 16:9 (Odyssey 2560x1440) : résolution inchangée' {
+        Invoke-MonoEcranOn -Settings (Get-TestSetting 'SN-GAUCHE') -Client (New-TestClient 1920 1080) | Should -Be 'ok'
+        @(Get-SimCall '/SetMonitors').Count | Should -Be 0
+    }
+
+    It 'client lui-même en 21:9 : résolution inchangée' {
+        Invoke-MonoEcranOn -Settings (Get-TestSetting) -Client (New-TestClient 3440 1440) | Should -Be 'ok'
+        @(Get-SimCall '/SetMonitors').Count | Should -Be 0
+    }
+
+    It "resolution = 'off' : jamais de /SetMonitors" {
+        Invoke-MonoEcranOn -Settings (Get-TestSetting -Resolution 'off') -Client (New-TestClient 1920 1080) | Should -Be 'ok'
+        @(Get-SimCall '/SetMonitors').Count | Should -Be 0
+        (Read-TestState).resolution | Should -BeNullOrEmpty
+    }
+
+    It "resolution = 'fixed' : ignore la résolution du client, prend la 1re de repli" {
+        Invoke-MonoEcranOn -Settings (Get-TestSetting -Resolution 'fixed') -Client (New-TestClient 1920 1080) | Should -Be 'ok'
+        Get-SimMode 0 | Should -Be '2560x1440'
+    }
+
+    It 'un seul écran branché : sauvegarde, passe en 16:9, un 2e « do » ne refait rien, l''undo remet le 21:9' {
+        foreach ($i in 1, 2) { $script:Sim[$i].Disconnected = 'Yes'; $script:Sim[$i].Active = 'No' }
+        $s = Get-TestSetting
+        Invoke-MonoEcranOn -Settings $s | Should -Be 'ok'
+        @(Get-SimCall '/disable').Count | Should -Be 0
+        @(Get-SimCall '/SaveConfig').Count | Should -Be 1
+        Get-SimMode 0 | Should -Be '2560x1440'
+        Invoke-MonoEcranOn -Settings $s | Should -Be 'deja-mono'
+        @(Get-SimCall '/SaveConfig').Count | Should -Be 1
+        Invoke-MonoEcranOff -Settings $s | Should -Be 'ok'
+        Get-SimMode 0 | Should -Be '3440x1440'
+        Test-Path (Join-Path $env:RESETPACK_REMOTE_DIR 'mono-ecran\etat.json') | Should -BeFalse
+    }
+
+    It 'undo normal : /LoadConfig remet le 21:9, aucun /SetMonitors de plus' {
+        $s = Get-TestSetting
+        Invoke-MonoEcranOn -Settings $s | Out-Null
+        $script:MmtCalls.Clear()
+        Invoke-MonoEcranOff -Settings $s | Should -Be 'ok'
+        @(Get-SimCall '/SetMonitors').Count | Should -Be 0
+        Get-SimMode 0 | Should -Be '3440x1440'
+        @($script:Sim | Where-Object { $_.Active -eq 'Yes' }).Count | Should -Be 3
+    }
+
+    It 'undo : si /LoadConfig oublie la résolution, la remet explicitement (3440x1440 à 144 Hz)' {
+        $script:SimLoadKeepsMode = $true
+        $s = Get-TestSetting
+        Invoke-MonoEcranOn -Settings $s | Out-Null
+        $script:MmtCalls.Clear()
+        Invoke-MonoEcranOff -Settings $s | Should -Be 'ok'
+        $set = @(Get-SimCall '/SetMonitors')
+        $set.Count | Should -Be 1
+        $set[0][1] | Should -Be 'Name=SN-PRINCIPAL Width=3440 Height=1440 DisplayFrequency=144'
+        $verbs = @($script:MmtCalls | ForEach-Object { $_[0] })
+        $verbs.IndexOf('/LoadConfig') | Should -BeLessThan $verbs.IndexOf('/SetMonitors')
+        Get-SimMode 0 | Should -Be '3440x1440'
+        $script:Sim[0].Frequency | Should -Be '144'
+    }
+
+    It 'secours (reactiver-ecrans) : remet aussi la résolution d''origine' {
+        $script:SimLoadKeepsMode = $true
+        $s = Get-TestSetting
+        Invoke-MonoEcranOn -Settings $s | Out-Null
+        Invoke-MonoEcranOff -Settings $s -Rescue | Should -Be 'ok'
+        Get-SimMode 0 | Should -Be '3440x1440'
+    }
+
+    It 'écran gardé perdu après /disable : restauration, aucun changement de résolution' {
+        $script:SimDisableAlsoKills = 'SN-PRINCIPAL'
+        Invoke-MonoEcranOn -Settings (Get-TestSetting) | Should -Be 'restaure'
+        @(Get-SimCall '/SetMonitors').Count | Should -Be 0
+        Get-SimMode 0 | Should -Be '3440x1440'
+    }
+
+    It 'lit la résolution du client dans les variables de Sunshine' {
+        $env:SUNSHINE_CLIENT_WIDTH = '1920'; $env:SUNSHINE_CLIENT_HEIGHT = '1080'; $env:SUNSHINE_CLIENT_FPS = '120'
+        $c = Get-StreamClientMode -Dir $TestDrive
+        $c.Width | Should -Be 1920
+        $c.Height | Should -Be 1080
+        $c.Fps | Should -Be 120
+        $c.Source | Should -Be 'sunshine'
+    }
+
+    It 'variables absentes ou invalides, sans client.json : pas de client' {
+        $env:SUNSHINE_CLIENT_WIDTH = 'abc'; $env:SUNSHINE_CLIENT_HEIGHT = '1080'
+        Get-StreamClientMode -Dir (Join-Path $TestDrive 'vide') | Should -BeNullOrEmpty
+    }
+
+    It 'relais : la tâche relit client.json s''il est frais, l''ignore s''il est périmé' {
+        $dir = Join-Path $TestDrive ('relais-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $env:SUNSHINE_CLIENT_WIDTH = '2560'; $env:SUNSHINE_CLIENT_HEIGHT = '1600'; $env:SUNSHINE_CLIENT_FPS = '60'
+        Save-StreamClientMode -Dir $dir -Client (Get-StreamClientMode -Dir $dir)
+        foreach ($k in $script:ClientVars) { [Environment]::SetEnvironmentVariable($k, $null) }
+        $c = Get-StreamClientMode -Dir $dir
+        $c.Width | Should -Be 2560
+        $c.Height | Should -Be 1600
+        $c.Source | Should -Be 'relais'
+        $file = Join-Path $dir 'client.json'
+        $j = [ordered]@{ date = (Get-Date).AddMinutes(-10).ToString('s'); width = 2560; height = 1600; fps = 60 }
+        Set-Content -LiteralPath $file -Value ($j | ConvertTo-Json) -Encoding UTF8
+        Get-StreamClientMode -Dir $dir | Should -BeNullOrEmpty
+    }
+}
+
 Describe 'scripts mono-écran : exécution réelle sous Windows PowerShell 5.1 (faux MultiMonitorTool)' -Skip:(-not (Get-Command powershell.exe -ErrorAction SilentlyContinue)) {
     BeforeAll {
         $script:Run = Join-Path $TestDrive 'run'
@@ -336,8 +560,14 @@ Describe 'scripts mono-écran : exécution réelle sous Windows PowerShell 5.1 (
     It 'bout en bout : on puis off, l''écran principal jamais désactivé, sortie 0' {
         $data = Join-Path $script:Run 'data-e2e'
         $mmt = Join-Path $script:Fake 'MultiMonitorTool.cmd'
-        Invoke-WinPsScript -Script 'mono-ecran-on.ps1' -MmtPath $mmt -DataDir $data | Should -Be 0
+        # Résolution du client passée comme Sunshine le fait : variables d'environnement du processus
+        $env:SUNSHINE_CLIENT_WIDTH = '1920'; $env:SUNSHINE_CLIENT_HEIGHT = '1080'
+        try { Invoke-WinPsScript -Script 'mono-ecran-on.ps1' -MmtPath $mmt -DataDir $data | Should -Be 0 }
+        finally { $env:SUNSHINE_CLIENT_WIDTH = $null; $env:SUNSHINE_CLIENT_HEIGHT = $null }
         $calls = @(Get-Content (Join-Path $script:Fake 'appels.txt'))
+        # 16:9 demandé sur l'écran gardé seulement (le faux outil ne change rien : le script essaie puis renonce)
+        ($calls | Where-Object { $_ -like '/SetMonitors*' })[0] | Should -Be '/SetMonitors "Name=SN-PRINCIPAL Width=1920 Height=1080 DisplayFrequency=144"'
+        ($calls | Where-Object { $_ -like '/SetMonitors*' -and $_ -notmatch 'Name=SN-PRINCIPAL ' }) | Should -BeNullOrEmpty
         ($calls | Where-Object { $_ -like '/SaveConfig*' }) | Should -Not -BeNullOrEmpty
         $dis = @($calls | Where-Object { $_ -like '/disable*' })
         $dis.Count | Should -Be 1
@@ -388,6 +618,7 @@ Describe 'Sunshine : global_prep_cmd dans sunshine.conf' {
         $lines | Should -Contain 'sunshine_name = OMEN'
         $lines | Should -Contain 'port = 47989'
         $lines | Should -Contain 'upnp = disabled'
+        $lines | Should -Contain 'dd_configuration_option = disabled'
         $value = Get-SunshineConfValue -Lines $lines -Key 'global_prep_cmd'
         (Read-JsonArray $value)[0].do | Should -Match 'mono-ecran-on\.ps1'
         $bytes = [IO.File]::ReadAllBytes($script:Conf)
@@ -660,6 +891,8 @@ Describe 'Invoke-RemoteModule (bout en bout, tout mocké)' {
         $settings = Get-Content (Join-Path $script:ToolsDir 'remote\settings.json') -Raw | ConvertFrom-Json
         $settings.mmtPath | Should -Be (Join-Path $script:ToolsDir 'MultiMonitorTool\MultiMonitorTool.exe')
         $settings.keepMonitor | Should -Be 'primary'
+        $settings.resolution | Should -Be 'client'
+        @($settings.resolutionFallback) | Should -Be @('2560x1440', '1920x1080')
 
         # Dossier des scripts : écriture réservée aux admins/SYSTEM, Utilisateurs en lecture/exécution seulement
         Should -Invoke icacls -Times 1 -Exactly -ParameterFilter {

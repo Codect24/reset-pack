@@ -3,6 +3,52 @@ projet: Reset_pack
 etat: en-cours
 ---
 
+## 2026-12-02 — Pendant un stream Moonlight, l'écran 34" 21:9 passe en 16:9, puis revient en 21:9 à la fin
+
+### Fait
+- **Passage en 16:9 dans les scripts mono-écran.** Au début du stream, l'écran gardé prend la forme de l'écran du
+  client. L'ordre d'essai :
+  - la résolution demandée par Moonlight (`SUNSHINE_CLIENT_WIDTH/HEIGHT`) ;
+  - sinon 2560×1440 ;
+  - puis 1920×1080.
+
+  Il garde sa fréquence si le pilote l'accepte. Chaque essai est vérifié en relisant la liste des écrans.
+- **À la fin du stream**, l'undo remet le 21:9 par `/LoadConfig`, puis contrôle la résolution et la remet
+  explicitement si besoin.
+- **Réglage :** `monoEcran.resolution` = `client` | `fixed` | `off` dans `config/remote.json`.
+- **`dd_configuration_option = disabled`** est imposé dans `sunshine.conf`.
+- **Tests :** 19 nouveaux tests (le fichier Remote passe de 51 à 70). La suite complète donne 319 OK, et PSSA ne fait
+  aucune remarque. Le test de bout en bout sous PowerShell 5.1 vérifie que la résolution du client arrive bien par les
+  variables d'environnement.
+- **Pas encore essayé sur l'OMEN.** Le nom de la colonne « Frequency » de MultiMonitorTool est supposé : sans elle,
+  le mode est appliqué sans imposer de fréquence.
+
+### Défis
+- **Le 27/11, Moonlight ne joignait pas l'OMEN hors de la maison.** Trois causes s'empilaient, trouvées depuis EXODIUS :
+  - l'OMEN était hors ligne dans Tailscale depuis environ 18 h. C'était la cause bloquante, réglée côté OMEN ;
+  - Moonlight n'avait enregistré que l'adresse locale, l'IP publique de la box et une IPv6. Aucune ne passe, puisque
+    aucun port n'est ouvert et que le pare-feu Sunshine n'accepte que Tailscale. Réglé en ajoutant l'IP Tailscale à la
+    main ;
+  - le Wi-Fi bloquait l'UDP (`tailscale netcheck` : `UDP: false`). Tailscale passait donc par un relais à Londres,
+    à environ 110 ms.
+- **Avec le 34" seul branché, le script sortait en « déjà mono-écran » sans rien sauvegarder.** Le 16:9 n'aurait alors
+  jamais été défait. L'état mémorise maintenant aussi la résolution d'origine, et un 2ᵉ « do » ne resauvegarde pas
+  l'agencement réduit.
+- **Le relais par tâche planifiée perd les variables de Sunshine.** Le script lancé par Sunshine dépose donc la
+  résolution du client dans `client.json`, que la tâche relit si le fichier a moins de 2 minutes.
+
+### Décisions
+- **Les scripts gardent seuls la main sur les écrans,** plutôt que la configuration d'écran intégrée à Sunshine
+  (`dd_resolution_option = auto`). Avec deux maîtres, l'agencement sauvegardé au début du stream pourrait figer le
+  16:9.
+- **Jamais une résolution plus grande que celle de l'écran** (pas de suréchantillonnage), et 3 essais au plus, pour ne
+  pas retarder l'ouverture du stream.
+
+### Pour l'article
+- **« Le 34 pouces qui rendait le stream illisible » :** une image 21:9 sur un portable 16:9 donne un bandeau. La
+  correction tient en quelques secondes au début de chaque stream.
+- **Une connexion qui ne marche pas, trois causes empilées :** il a fallu les lever une par une.
+
 ## 2026-11-25 — Le pack sait monter le nouveau PC OMEN 35L de bout en bout, sans le resetter
 
 ### Fait

@@ -21,7 +21,11 @@
   "scriptsDir": "{Tools}\\remote",
   "monoEcran": {
     "settleMs": 1500,
-    "timeoutSec": 20
+    "timeoutSec": 20,
+    "resolution": "client",
+    "_resolution": "Forme de l'image pendant le stream. L'ecran garde (34 pouces 21:9) prend la forme de l'ecran du client, sinon Moonlight affiche un bandeau sur EXODIUS (16:9). 'client' = la resolution demandee par Moonlight (SUNSHINE_CLIENT_WIDTH/HEIGHT), puis celles de repli ; 'fixed' = celles de repli seulement ; 'off' = ne jamais toucher a la resolution. L'undo remet la resolution d'origine.",
+    "resolutionFallback": ["2560x1440", "1920x1080"],
+    "_resolutionFallback": "Essayees dans l'ordre si la resolution du client est refusee ou plus grande que celle de l'ecran. 16:9 uniquement."
   },
 
   "sunshine": {
@@ -35,9 +39,10 @@
     "udpOffsets": [9, 10, 11, 13, 21],
     "_ports": "Ports = basePort (ou 'port' de sunshine.conf) + offset. TCP 47984 HTTPS, 47989 HTTP, 47990 WebUI, 48010 RTSP. UDP 47998 video, 47999 controle, 48000 audio (src/stream.h) + 48002/48010 listes par la doc historique. Tous limites a Tailscale.",
     "enforce": {
-      "upnp": "disabled"
+      "upnp": "disabled",
+      "dd_configuration_option": "disabled"
     },
-    "_enforce": "Valeurs imposees dans sunshine.conf. upnp=disabled : Sunshine ne doit JAMAIS ouvrir de port sur la Livebox. origin_web_ui_allowed=wan est en plus toujours ramene a lan."
+    "_enforce": "Valeurs imposees dans sunshine.conf. upnp=disabled : Sunshine ne doit JAMAIS ouvrir de port sur la Livebox. dd_configuration_option=disabled : la configuration d'ecran integree a Sunshine reste coupee, les scripts mono-ecran sont les seuls a toucher aux ecrans et a la resolution (deux maitres = restauration fausse). origin_web_ui_allowed=wan est en plus toujours ramene a lan."
   },
 
   "firewall": {

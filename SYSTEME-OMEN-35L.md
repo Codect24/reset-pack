@@ -347,6 +347,10 @@ désactivée** pour le nœud OMEN (sinon il sort du tailnet pendant un voyage). 
 
 **Mono-écran automatique** ✅ — `global_prep_cmd` de Sunshine → NirSoft MultiMonitorTool :
 *Do* = sauvegarde l'agencement + désactive les écrans 2 et 3 ; *Undo* = réactive tout + recharge l'agencement exact.
+*Passage en 16:9* (ajouté le 2026-12-02, écran 34" 21:9) : pendant le stream, l'écran gardé prend la résolution demandée
+par Moonlight (`SUNSHINE_CLIENT_WIDTH/HEIGHT`), sinon 2560×1440 puis 1920×1080, à sa fréquence si possible ; l'*Undo*
+remet le 21:9 (`/LoadConfig`, puis contrôle explicite). Réglage : `monoEcran.resolution` = `client` | `fixed` | `off`.
+La configuration d'écran intégrée à Sunshine (`dd_configuration_option`) reste coupée : un seul maître des écrans.
 À valider sur la vraie machine :
 - ne **jamais** désactiver l'écran capté par Sunshine ;
 - cibler les écrans par **numéro de série** (les `\\.\DISPLAYn` bougent) ;

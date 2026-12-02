@@ -7,6 +7,10 @@
 #   2. cibler les écrans par numéro de série / Monitor ID, jamais par un \\.\DISPLAYn fixé à l'avance ;
 #   3. ne jamais lever d'exception vers Sunshine (les scripts sortent toujours en 0).
 #
+# Passage en 16:9 : l'écran gardé prend la forme de l'écran du client (ex. 34" 21:9 -> 16:9 pour EXODIUS), sinon
+# Moonlight afficherait une image en bandeau. Résolution demandée par Moonlight (SUNSHINE_CLIENT_WIDTH/HEIGHT), sinon
+# celles de repli (settings.json). L'undo remet la résolution d'origine (/LoadConfig, puis contrôle explicite).
+#
 # Données : %LOCALAPPDATA%\ResetPack\ (remote.log + mono-ecran\agencement.cfg + mono-ecran\etat.json).
 # $env:RESETPACK_REMOTE_DIR remplace ce dossier (tests).
 
@@ -53,6 +57,9 @@ function Get-MonoSetting {
         taskRescue  = 'ResetPack-ReactiverEcrans'
         settleMs    = 1500
         timeoutSec  = 20
+        # 'client' = résolution demandée par Moonlight puis repli ; 'fixed' = repli seulement ; 'off' = ne pas toucher
+        resolution         = 'client'
+        resolutionFallback = @('2560x1440', '1920x1080')
     }
     $file = Join-Path $Dir 'settings.json'
     if (Test-Path -LiteralPath $file) {
@@ -151,6 +158,10 @@ function ConvertTo-MonitorList {
         $name = Get-MonoField $r @('Name', 'name')
         $mid = Get-MonoField $r @('Monitor ID', 'monitor_id')
         if (-not $name -and -not $mid) { continue }
+        $w = 0; $h = 0; $hz = 0
+        $res = ConvertTo-MonoMode (Get-MonoField $r @('Resolution', 'resolution'))
+        if ($res) { $w = $res.Width; $h = $res.Height }
+        if ((Get-MonoField $r @('Frequency', 'frequency')) -match '(\d+)') { $hz = [int]$Matches[1] }
         $list.Add([pscustomobject]@{
                 Name         = $name
                 Active       = ConvertTo-MonoBool (Get-MonoField $r @('Active', 'active'))
@@ -160,6 +171,9 @@ function ConvertTo-MonitorList {
                 ShortId      = Get-MonoField $r @('Short Monitor ID', 'short_monitor_id')
                 Serial       = Get-MonoField $r @('Monitor Serial Number', 'monitor_serial_number')
                 MonitorName  = Get-MonoField $r @('Monitor Name', 'monitor_name')
+                Width        = $w
+                Height       = $h
+                Frequency    = $hz
             })
     }
     return $list.ToArray()
@@ -269,9 +283,10 @@ function Get-MonitorToDisable {
 }
 
 function Save-MonoState {
-    param([Parameter(Mandatory)][string]$Path, [string]$Kept, [string[]]$Disabled)
-    $state = [ordered]@{ date = (Get-Date).ToString('s'); kept = $Kept; disabled = @($Disabled) }
-    [IO.File]::WriteAllText($Path, ($state | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
+    # $Resolution : $null, ou { from = '3440x1440' ; fromHz = 144 ; applied = '2560x1440' ou $null }.
+    param([Parameter(Mandatory)][string]$Path, [string]$Kept, [string[]]$Disabled = @(), $Resolution)
+    $state = [ordered]@{ date = (Get-Date).ToString('s'); kept = $Kept; disabled = @($Disabled); resolution = $Resolution }
+    [IO.File]::WriteAllText($Path, ($state | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding $false))
 }
 
 function Read-MonoState {
@@ -280,9 +295,174 @@ function Read-MonoState {
     try { return (Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
 }
 
+# ============================================================================
+# Passage en 16:9 (forme de l'écran du client)
+# ============================================================================
+function ConvertTo-MonoMode {
+    # « 3440 X 1440 » (MultiMonitorTool), « 2560x1440 » (config) -> { Width ; Height }. $null si illisible.
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if ("$Text" -match '(\d{3,5})\s*[xX\u00D7]\s*(\d{3,5})') {
+        return [pscustomobject]@{ Width = [int]$Matches[1]; Height = [int]$Matches[2] }
+    }
+    return $null
+}
+
+function Format-MonoMode {
+    param($Mode)
+    return ('{0}x{1}' -f $Mode.Width, $Mode.Height)
+}
+
+function Get-StreamClientMode {
+    # Résolution demandée par Moonlight : Sunshine la passe aux commandes de préparation (SUNSHINE_CLIENT_WIDTH,
+    # SUNSHINE_CLIENT_HEIGHT, SUNSHINE_CLIENT_FPS). Via le relais (tâche planifiée), ces variables sont perdues :
+    # on relit alors client.json, déposé dans $Dir par le script lancé par Sunshine, s'il a moins de $MaxAgeSec s.
+    param([string]$Dir, [int]$MaxAgeSec = 120)
+    $w = 0; $h = 0; $fps = 0
+    if ([int]::TryParse("$env:SUNSHINE_CLIENT_WIDTH", [ref]$w) -and [int]::TryParse("$env:SUNSHINE_CLIENT_HEIGHT", [ref]$h) -and
+        ($w -gt 0) -and ($h -gt 0)) {
+        $null = [int]::TryParse("$env:SUNSHINE_CLIENT_FPS", [ref]$fps)
+        return [pscustomobject]@{ Width = $w; Height = $h; Fps = $fps; Source = 'sunshine' }
+    }
+    if (-not $Dir) { return $null }
+    $file = Join-Path $Dir 'client.json'
+    if (-not (Test-Path -LiteralPath $file)) { return $null }
+    try {
+        $j = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+        $age = ((Get-Date) - [datetime]$j.date).TotalSeconds
+        if (($age -ge 0) -and ($age -le $MaxAgeSec) -and ([int]$j.width -gt 0) -and ([int]$j.height -gt 0)) {
+            return [pscustomobject]@{ Width = [int]$j.width; Height = [int]$j.height; Fps = [int]$j.fps; Source = 'relais' }
+        }
+    } catch {
+        Write-MonoLog "client.json illisible ($($_.Exception.Message)) : résolutions de repli" 'WARN'
+    }
+    return $null
+}
+
+function Save-StreamClientMode {
+    # Avant le relais : dépose la résolution du client pour la tâche planifiée, qui ne voit pas les variables de Sunshine.
+    param([Parameter(Mandatory)][string]$Dir, $Client)
+    if ((-not $Client) -or ($Client.Source -ne 'sunshine')) { return }
+    try {
+        $j = [ordered]@{ date = (Get-Date).ToString('s'); width = $Client.Width; height = $Client.Height; fps = $Client.Fps }
+        [IO.File]::WriteAllText((Join-Path $Dir 'client.json'), ($j | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
+    } catch {
+        Write-MonoLog "client.json non écrit ($($_.Exception.Message)) : la tâche prendra les résolutions de repli" 'WARN'
+    }
+}
+
+function Get-StreamModeCandidate {
+    # Modes à essayer sur l'écran gardé pour que l'image ait la forme de l'écran du client (ex. 21:9 -> 16:9).
+    # Rien si la fonction est coupée, si la résolution de l'écran est illisible, ou s'il a déjà la bonne forme
+    # (écart de ratio < 0,05). Ordre : la résolution demandée par Moonlight (mode 'client'), puis celles de repli.
+    # Jamais plus grand que la résolution actuelle (pas de suréchantillonnage), jamais elle-même, 3 essais au plus.
+    param([Parameter(Mandatory)]$Kept, [Parameter(Mandatory)]$Settings, $Client)
+    $mode = ("$($Settings.resolution)").Trim().ToLower()
+    if ($mode -notin @('client', 'fixed')) { return @() }
+    if ((-not $Kept.Width) -or (-not $Kept.Height)) {
+        Write-MonoLog "résolution de l'écran gardé illisible : pas de passage en 16:9" 'WARN'
+        return @()
+    }
+    $list = New-Object System.Collections.Generic.List[object]
+    if (($mode -eq 'client') -and $Client -and ($Client.Width -gt 0) -and ($Client.Height -gt 0)) {
+        $list.Add([pscustomobject]@{ Width = [int]$Client.Width; Height = [int]$Client.Height })
+    }
+    foreach ($f in @($Settings.resolutionFallback)) {
+        $m = ConvertTo-MonoMode ([string]$f)
+        if ($m) { $list.Add($m) } elseif ($f) { Write-MonoLog "résolution de repli illisible : '$f'" 'WARN' }
+    }
+    if ($list.Count -eq 0) { return @() }
+    $target = $list[0].Width / $list[0].Height
+    if ([math]::Abs(($Kept.Width / $Kept.Height) - $target) -lt 0.05) { return @() }
+    $seen = @{}
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($m in $list) {
+        $key = Format-MonoMode $m
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        if (($m.Width -gt $Kept.Width) -or ($m.Height -gt $Kept.Height)) { continue }
+        if (($m.Width -eq $Kept.Width) -and ($m.Height -eq $Kept.Height)) { continue }
+        $out.Add($m)
+        if ($out.Count -ge 3) { break }
+    }
+    return $out.ToArray()
+}
+
+function Find-MonitorById {
+    # Écran désigné par un identifiant MultiMonitorTool (n° de série, Monitor ID, Short ID, \\.\DISPLAYn). Unique ou $null.
+    param([object[]]$Monitors, [string]$Id)
+    if (-not $Id) { return $null }
+    $hits = @($Monitors | Where-Object { ($Id -ieq $_.Serial) -or ($Id -ieq $_.MonitorId) -or ($Id -ieq $_.ShortId) -or ($Id -ieq $_.Name) })
+    if ($hits.Count -eq 1) { return $hits[0] }
+    return $null
+}
+
+function Invoke-StreamMode {
+    # Applique le 1er mode accepté sur l'écran gardé (et lui seul), vérifié en relisant la liste des écrans.
+    # D'abord à la fréquence actuelle (garder 144 Hz), puis sans fréquence si Windows refuse.
+    # Renvoie le mode appliqué ('2560x1440') ou $null.
+    param(
+        [Parameter(Mandatory)]$Settings,
+        [Parameter(Mandatory)][string]$KeptId,
+        [object[]]$Candidates,
+        [int]$Hz,
+        [Parameter(Mandatory)][string]$WorkDir
+    )
+    $exe = [string]$Settings.mmtPath
+    $timeout = [int]$Settings.timeoutSec
+    if ($KeptId -match '\s') {
+        Write-MonoLog "identifiant de l'écran gardé avec espace ('$KeptId') : /SetMonitors impossible, résolution inchangée" 'WARN'
+        return $null
+    }
+    foreach ($m in @($Candidates)) {
+        $base = 'Name={0} Width={1} Height={2}' -f $KeptId, $m.Width, $m.Height
+        $specs = @($base)
+        if ($Hz -gt 0) { $specs = @("$base DisplayFrequency=$Hz", $base) }
+        foreach ($spec in $specs) {
+            $null = Invoke-Mmt -Exe $exe -Arguments @('/SetMonitors', $spec) -TimeoutSec $timeout
+            Start-Sleep -Milliseconds ([int]$Settings.settleMs)
+            $now = Find-MonitorById -Monitors @(Get-MonitorList -Exe $exe -WorkDir $WorkDir -TimeoutSec $timeout) -Id $KeptId
+            if ($now -and ($now.Width -eq $m.Width) -and ($now.Height -eq $m.Height)) {
+                Write-MonoLog "résolution du stream : $(Format-MonoMode $m) ($spec)"
+                return (Format-MonoMode $m)
+            }
+        }
+        Write-MonoLog "mode $(Format-MonoMode $m) refusé par l'écran ou le pilote" 'WARN'
+    }
+    return $null
+}
+
+function Restore-StreamMode {
+    # Filet de l'undo : si /LoadConfig n'a pas remis la résolution d'origine de l'écran gardé, on la remet.
+    param([Parameter(Mandatory)]$Settings, $State, [Parameter(Mandatory)][string]$WorkDir)
+    if ((-not $State) -or (-not $State.resolution) -or (-not $State.resolution.from)) { return }
+    $from = ConvertTo-MonoMode ([string]$State.resolution.from)
+    $id = [string]$State.kept
+    if ((-not $from) -or (-not $id)) { return }
+    $exe = [string]$Settings.mmtPath
+    $timeout = [int]$Settings.timeoutSec
+    $hz = [int]$State.resolution.fromHz
+    $base = 'Name={0} Width={1} Height={2}' -f $id, $from.Width, $from.Height
+    $specs = @($null, $base)
+    if ($hz -gt 0) { $specs = @($null, "$base DisplayFrequency=$hz", $base) }
+    foreach ($spec in $specs) {
+        if ($spec) { $null = Invoke-Mmt -Exe $exe -Arguments @('/SetMonitors', $spec) -TimeoutSec $timeout }
+        Start-Sleep -Milliseconds ([int]$Settings.settleMs)
+        $now = Find-MonitorById -Monitors @(Get-MonitorList -Exe $exe -WorkDir $WorkDir -TimeoutSec $timeout) -Id $id
+        if (-not $now) { Write-MonoLog "écran gardé '$id' introuvable : résolution d'origine non vérifiée" 'WARN'; return }
+        if (($now.Width -eq $from.Width) -and ($now.Height -eq $from.Height)) {
+            if ($spec) { Write-MonoLog "résolution d'origine remise : $($State.resolution.from) ($spec)" }
+            else { Write-MonoLog "résolution d'origine en place ($($State.resolution.from))" }
+            return
+        }
+    }
+    Write-MonoLog "résolution d'origine $($State.resolution.from) NON remise : Paramètres > Affichage, ou reactiver-ecrans" 'ERREUR'
+}
+
 function Invoke-MonoEcranOn {
-    # « Do » : sauvegarde l'agencement, puis désactive tous les écrans sauf celui capté. Renvoie un statut.
-    param([Parameter(Mandatory)]$Settings)
+    # « Do » : sauvegarde l'agencement, désactive tous les écrans sauf celui capté, puis donne à l'écran gardé la forme
+    # de l'écran du client (ex. 21:9 -> 16:9). $Client : résolution demandée par Moonlight (Get-StreamClientMode).
+    # Renvoie un statut.
+    param([Parameter(Mandatory)]$Settings, $Client)
     $exe = [string]$Settings.mmtPath
     $timeout = [int]$Settings.timeoutSec
     if (-not (Test-Path -LiteralPath $exe)) {
@@ -306,15 +486,23 @@ function Invoke-MonoEcranOn {
         return 'ecran-garde-introuvable'
     }
     $targets = @(Get-MonitorToDisable -Monitors $mons -Kept $kept)
-    if ($targets.Count -eq 0) {
-        Write-MonoLog "déjà en mono-écran ($($kept.Name)) : rien à faire"
+    if ($Client) { Write-MonoLog "client : $(Format-MonoMode $Client) ($($Client.Source))" }
+    $modes = @(Get-StreamModeCandidate -Kept $kept -Settings $Settings -Client $Client)
+    if (($targets.Count -eq 0) -and ($modes.Count -eq 0)) {
+        Write-MonoLog "déjà en mono-écran ($($kept.Name)) à la bonne forme : rien à faire"
         return 'deja-mono'
     }
 
-    # Sauvegarde de l'agencement COMPLET. Si un mono-écran est déjà engagé (undo jamais joué), on garde
-    # la sauvegarde d'origine : en refaire une figerait l'agencement réduit.
+    # Sauvegarde de l'agencement COMPLET (résolutions comprises). Si un mono-écran est déjà engagé (undo jamais
+    # joué), on garde la sauvegarde d'origine : en refaire une figerait l'agencement réduit ou la résolution 16:9.
+    $prev = Read-MonoState -Path $stateFile
     $inactive = @($mons | Where-Object { (-not $_.Active) -and (-not $_.Disconnected) })
-    if ((Test-Path -LiteralPath $stateFile) -and (Test-Path -LiteralPath $cfg) -and ($inactive.Count -gt 0)) {
+    $engaged = $false
+    if ($prev -and (Test-Path -LiteralPath $cfg)) {
+        if ($inactive.Count -gt 0) { $engaged = $true }
+        elseif ($prev.resolution -and $prev.resolution.applied -and ((Format-MonoMode $kept) -eq [string]$prev.resolution.applied)) { $engaged = $true }
+    }
+    if ($engaged) {
         Write-MonoLog "mono-écran déjà engagé : agencement d'origine conservé"
     } else {
         Remove-Item -LiteralPath $cfg -Force -ErrorAction SilentlyContinue
@@ -327,27 +515,51 @@ function Invoke-MonoEcranOn {
 
     $keptId = Get-MonitorTargetId -Monitor $kept -Monitors $mons
     if (-not $keptId) { $keptId = $kept.Name }
-    if (-not $kept.Primary) {
-        # Windows ne peut pas désactiver l'écran principal : l'écran gardé le devient d'abord.
-        $null = Invoke-Mmt -Exe $exe -Arguments @('/SetPrimary', $keptId) -TimeoutSec $timeout
+    # Ce que l'undo devra défaire : écrans désactivés (cumulés si déjà engagé) + résolution d'origine.
+    $disabledAll = New-Object System.Collections.Generic.List[string]
+    if ($engaged) { foreach ($d in @($prev.disabled)) { if ($d -and -not $disabledAll.Contains([string]$d)) { $disabledAll.Add([string]$d) } } }
+    foreach ($t in $targets) { if (-not $disabledAll.Contains($t)) { $disabledAll.Add($t) } }
+    $res = $null
+    if ($engaged -and $prev.resolution -and $prev.resolution.from) {
+        $res = [ordered]@{ from = [string]$prev.resolution.from; fromHz = [int]$prev.resolution.fromHz; applied = $prev.resolution.applied }
+    } elseif ($modes.Count -gt 0) {
+        $res = [ordered]@{ from = (Format-MonoMode $kept); fromHz = [int]$kept.Frequency; applied = $null }
     }
-    # L'état est écrit AVANT /disable : l'undo et le secours sauront quoi réactiver même si la suite plante.
-    Save-MonoState -Path $stateFile -Kept $keptId -Disabled $targets
-    $null = Invoke-Mmt -Exe $exe -Arguments (@('/disable') + $targets) -TimeoutSec $timeout
-    Write-MonoLog "désactivés : $($targets -join ', ') ; gardé : $keptId"
+    # L'état est écrit AVANT toute action : l'undo et le secours sauront quoi défaire même si la suite plante.
+    Save-MonoState -Path $stateFile -Kept $keptId -Disabled $disabledAll.ToArray() -Resolution $res
 
-    # Contrôle : l'écran gardé doit rester actif, sinon restauration immédiate (pas de bureau noir).
-    Start-Sleep -Milliseconds ([int]$Settings.settleMs)
-    $after = @(Get-MonitorList -Exe $exe -WorkDir $stateDir -TimeoutSec $timeout)
-    if ($after.Count -eq 0) {
-        Write-MonoLog 'contrôle après /disable impossible (liste vide)' 'WARN'
-        return 'ok-non-verifie'
+    if ($targets.Count -gt 0) {
+        if (-not $kept.Primary) {
+            # Windows ne peut pas désactiver l'écran principal : l'écran gardé le devient d'abord.
+            $null = Invoke-Mmt -Exe $exe -Arguments @('/SetPrimary', $keptId) -TimeoutSec $timeout
+        }
+        $null = Invoke-Mmt -Exe $exe -Arguments (@('/disable') + $targets) -TimeoutSec $timeout
+        Write-MonoLog "désactivés : $($targets -join ', ') ; gardé : $keptId"
+
+        # Contrôle : l'écran gardé doit rester actif, sinon restauration immédiate (pas de bureau noir).
+        Start-Sleep -Milliseconds ([int]$Settings.settleMs)
+        $after = @(Get-MonitorList -Exe $exe -WorkDir $stateDir -TimeoutSec $timeout)
+        if ($after.Count -eq 0) {
+            Write-MonoLog 'contrôle après /disable impossible (liste vide) : résolution laissée telle quelle' 'WARN'
+            return 'ok-non-verifie'
+        }
+        $k2 = @($after | Where-Object { Test-SameMonitor $_ $kept }) | Select-Object -First 1
+        if ((-not $k2) -or (-not $k2.Active)) {
+            Write-MonoLog "ALERTE : l'écran gardé n'est plus actif après /disable -> restauration complète" 'ERREUR'
+            $null = Invoke-MonoEcranOff -Settings $Settings -Rescue
+            return 'restaure'
+        }
     }
-    $k2 = @($after | Where-Object { Test-SameMonitor $_ $kept }) | Select-Object -First 1
-    if ((-not $k2) -or (-not $k2.Active)) {
-        Write-MonoLog "ALERTE : l'écran gardé n'est plus actif après /disable -> restauration complète" 'ERREUR'
-        $null = Invoke-MonoEcranOff -Settings $Settings -Rescue
-        return 'restaure'
+
+    if ($modes.Count -gt 0) {
+        $applied = Invoke-StreamMode -Settings $Settings -KeptId $keptId -Candidates $modes -Hz ([int]$kept.Frequency) -WorkDir $stateDir
+        if ($applied) {
+            $res.applied = $applied
+            Save-MonoState -Path $stateFile -Kept $keptId -Disabled $disabledAll.ToArray() -Resolution $res
+        } else {
+            $tried = ($modes | ForEach-Object { Format-MonoMode $_ }) -join ', '
+            Write-MonoLog "aucun des modes $tried accepté : stream à la résolution actuelle ($(Format-MonoMode $kept))" 'WARN'
+        }
     }
     return 'ok'
 }
@@ -400,6 +612,7 @@ function Invoke-MonoEcranOff {
     } else {
         Write-MonoLog "pas d'agencement sauvegardé : écrans réactivés sans recharger la disposition" 'WARN'
     }
+    Restore-StreamMode -Settings $Settings -State $state -WorkDir $stateDir
     Remove-Item -LiteralPath $stateFile -Force -ErrorAction SilentlyContinue
     return 'ok'
 }

@@ -1,5 +1,6 @@
 ﻿# mono-ecran-off.ps1 : commande « undo » du global_prep_cmd de Sunshine (fin de stream).
-# Réactive les écrans désactivés par mono-ecran-on puis recharge l'agencement exact (/LoadConfig).
+# Réactive les écrans désactivés par mono-ecran-on puis recharge l'agencement exact (/LoadConfig), résolution
+# d'origine comprise (ex. retour en 21:9), avec un contrôle explicite de cette résolution.
 # Sans mono-écran engagé (pas d'état mémorisé), ne touche à rien.
 # Lancé en session 0 / SYSTEM : relais vers la tâche planifiée ResetPack-MonoEcranOff (contexte utilisateur).
 # Sort TOUJOURS en 0. Journal : %LOCALAPPDATA%\ResetPack\remote.log
